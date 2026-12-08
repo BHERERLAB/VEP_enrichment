@@ -33,7 +33,6 @@ fi
 [[ -f "$PARAMS" ]] || { echo "Missing parameters: $PARAMS" >&2; exit 1; }
 command -v nextflow >/dev/null || { echo 'Load Nextflow/Java first' >&2; exit 1; }
 args=(run "$ROOT/main.nf" -params-file "$PARAMS" -profile "$PROFILE" -work-dir "$WORK_DIR" --python_env "$PYTHON_ENV")
-args+=(-dump-hashes json)
 
 case "$RESUME" in
   true) args+=(-resume);;
