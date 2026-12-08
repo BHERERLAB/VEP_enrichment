@@ -414,7 +414,7 @@ workflow {
     def cache = params.skip_vep ? [] : file(params.vep_cache, checkIfExists:true)
     def sources = channel.fromPath(params.vcfs, checkIfExists:true).collect().map { paths -> paths.sort { a,b -> a.toString() <=> b.toString() } }
     VALIDATE_INPUTS(sources, fasta, fai, samples, populations, bed, genes, settings)
-    def meta = VALIDATE_INPUTS.out.meta.first()
+    def meta = VALIDATE_INPUTS.out.meta
     def manifest = meta.map { _ids, _groups, manifestPath, _bed, _genes -> manifestPath }
     def selectedGenes = meta.map { _ids, _groups, _manifest, _bed, genePath -> genePath }
     def shards = sources.flatMap { paths -> paths.withIndex().collect { p,i -> tuple(String.format('input%04d',i+1),p) } }

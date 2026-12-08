@@ -1,251 +1,354 @@
 # VEP annotation and population variant enrichment
 
-Version 0.2.1 is a new Nextflow DSL2 implementation for one cohort per run, including chromosome-sharded VCF/BCF inputs. It adds optional BED/sample/gene selection, overall and cluster counts, both gnomAD NFE comparisons, readable transcript tables, and correction across all chromosomes.
+Version **0.3.0**. A Nextflow DSL2 pipeline for offline VEP annotation, cohort and
+population allele counting, gene selection, and variant enrichment against
+gnomAD exome NFE and NFE non-cancer reference counts.
 
-Design inspiration: [CERC VEP pipeline](https://github.com/CERC-Genomic-Medicine/vep_pipeline), reviewed on 2026-11-24. It retains the chromosome-window annotation and concatenation approach, configurable offline VEP, LoFTEE and CADD. It uses a rewritten orchestration rather than importing the upstream pipeline. The TSV exporter adapts Justin's supplied Python code.
+Supports chromosome shards, including separate chrX PAR1, PAR2 and non-PAR inputs.
+Files from the same chromosome are combined into one chromosome output. All shards
+must contain the same sample IDs and disjoint variant records.
 
-**Validation:** see VALIDATION.md for checks completed on the CSQ-based revision and the remaining VEP/Narval checks.
+## Quick start
+
+1. Install Nextflow >=25.10.0 with compatible Java, bcftools/htslib 1.21 or a
+   compatible release with the `fill-tags` and `setGT` plugins, and Python >=3.11.
+   The pinned dependencies must have wheels/build support for your Python version.
+2. Create a Python environment and install dependencies on a machine with internet:
+
+   ```bash
+   python3 -m venv /path/to/venv
+   source /path/to/venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+3. Prepare an offline VEP executable/image, a matching cache release, an uncompressed
+   reference FASTA with adjacent `.fai`, and the gnomAD custom VCF and its index.
+   Downloads and image pulls must be completed before submitting offline jobs.
+4. Copy `params.example.json` to `params.json` and replace every `/path/to/` path.
+   `params.json` in the release archive is the same portable template. Configure
+   `vep_version` to match the executable and cache; **112 is an example/default,
+   not a requirement to use that release**. Set `vep_container` and
+   `analysis_container` if using images.
+5. Run locally, with all required executables available:
+
+   ```bash
+   nextflow run main.nf -params-file params.json -work-dir work_vep_enrichment -resume
+   ```
+
+For SLURM, load your site's Nextflow, Java, bcftools and optional Apptainer modules
+before submission. Submit from the repository root:
+
+```bash
+export PYTHON_ENV=/path/to/venv
+export PROFILE=slurm,apptainer   # Use slurm when not using container images.
+sbatch --account=YOUR_ACCOUNT run_pipeline.sh
+```
+
+Set `account` in the parameter JSON for **worker** jobs; the `sbatch --account`
+argument applies to the controller. The launcher accepts `PIPELINE_DIR`, `PARAMS`,
+`PROFILE`, `WORK_DIR`, `RESUME=true|false`, and optional `PYTHON_ENV` environment
+overrides. It activates a supplied virtualenv and forwards its path to workers.
+When `PYTHON_ENV` is unset, `python_env` from the parameter file applies. An explicit
+empty `PYTHON_ENV` selects the Python on PATH. Analysis images use their own Python.
+
+The controller can run for three days by default; change its `#SBATCH --time` or
+submission options for longer workflows. Worker requests are in `nextflow.config`
+and the process definitions. Genome VCF concatenation requests **64 GB and 24 h**.
+Analysis tasks receive at most two retries, then use `finish` so already running
+tasks can complete. This retries any analysis failure and does not guarantee a
+new compute node or repair filesystem errors.
 
 ## Workflow
 
-1. Validate VCF headers, sample sets, optional files, FASTA contigs and cohort metadata. Produce one effective sample list and a stable mapping of population labels to safe INFO suffixes.
-2. Optionally restrict records to a BED and select samples. Mask partially missing calls and optional low-quality genotypes. Normalize and split multiallelic alleles using your FASTA.
-3. Run bcftools fill-tags across the selected cohort, then for each supplied population. Apply optional site QC and zero-AC removal after recalculation.
-4. VEP supplies the gnomAD reference annotations through your existing VEP configuration; there is no separate gnomAD input or bcftools reference-annotation process.
-5. Discover occupied coordinate windows from the prepared variants. Use 25 Mb windows by default; no fixed upper chromosome-size limit. Assign each variant to its window by POS, avoiding duplication of indels spanning window boundaries.
-6. Drop genotypes after all counts are calculated, and run VEP once per window with optional LoFTEE/CADD/CONTEXT. Carry the overall and population counts in INFO through annotation. Compare input/output variant keys to detect VEP dropping or changing variants.
-7. Concatenate windows into indexed chromosome VCFs and optionally produce a genome-wide VCF.
-8. Export all-transcript TSVs, optionally select variants matching any requested VEP gene SYMBOL, and export the selected VCF/transcript/variant tables.
-9. Test overall and population allele counts against each gnomAD reference in parallel by chromosome.
-10. Pool all chromosome test results in a disk-backed SQLite database and compute within-population and combined cluster FDR values.
+1. Validate sample sets, FASTA/VCF contig compatibility and optional metadata.
+2. Subset samples and optional BED intervals; mask partial and optionally poor
+   genotypes; normalize and split multiallelic sites; retain SNPs and indels.
+3. Recalculate overall and population allele counts; apply site QC and optional
+   removal of variants with overall AC=0.
+4. Discover occupied windows and annotate each with VEP offline. Drop genotypes
+   after counting; check that VEP preserves input variant keys.
+5. Merge annotated windows and chromosome shards; optionally write a genome VCF.
+6. Export all annotations and optionally gene-selected variants/transcripts.
+7. Run Fisher tests by chromosome; pool results across chromosomes for BH FDR.
+8. Merge the three annotation table types into genomewide compressed TSVs.
 
-This version supports genotyped SNPs/indels, including imputed VCFs with hard-called GT. It excludes structural/non-variant symbolic records. It does not convert dosages to integer counts, perform ancestry inference or determine unrelatedness. Supply the relevant sample IDs and population labels.
+`skip_vep=false` runs VEP (the default). `skip_vep=true` reuses already annotated,
+normalized, biallelic input; it rejects multiallelic inputs or normalization changes
+and cannot refresh ClinVar. It is used by the synthetic smoke test.
 
-## Files and dependencies
+## Inputs and parameters
 
-Files generated by the builder:
+| Parameter | Description / default |
+| --- | --- |
+| `vcfs` | Required local VCF/BCF path or glob; quote globs in shell commands. |
+| `fasta` | Required reference FASTA with adjacent `.fai`. |
+| `samples` | Optional unique sample IDs, one per line; otherwise all samples. |
+| `populations` | Optional TSV with exactly `sample_id` and `population` columns. |
+| `bed` | Optional BED, zero-based start and exclusive end; applied before annotation. |
+| `genes` | Optional exact, case-sensitive VEP SYMBOLs, one per line. No aliases resolved. |
+| `outdir` | Output directory; default `results`. |
+| `assembly` | `GRCh37` or `GRCh38`; default `GRCh38`. |
+| `window_size` | Annotation window width; default 25,000,000 bp. |
+| `vep_cache` / `vep_version` | Local cache directory and matching VEP/cache release. |
+| `vep_flags` | Additional trusted VEP shell options, including the gnomAD custom annotation. |
+| `clinvar_vcf` | Optional local ClinVar VCF snapshot with adjacent `.tbi`; default null. |
+| `enable_loftee` / `enable_cadd` / `enable_context` | Config defaults true/true/false; portable example disables all three until resources are configured. |
+| `loftee_flags` | Extra text appended to the LoF plugin specification; include a leading comma when needed. |
+| `cadd_indels` | Optional CADD indel filename under the assembly-specific CADD directory. |
+| `genotype_filter` | bcftools expression selecting genotypes to mask; default empty. |
+| `site_filter` | bcftools expression selecting sites to retain after recounting; default empty. |
+| `remove_zero_ac` | Drop variants absent from the whole selected cohort; default true. |
+| `info_cols` | INFO fields exported to annotation TSVs; see config defaults. |
+| `reference_csq_fields` | Mapping of four required logical gnomAD counts to CSQ field names. |
+| `alternative` | `greater` (enrichment only, default) or `two-sided` (enrichment/depletion). |
+| `alpha` / `confidence` | FDR threshold 0.05 / exact CI confidence level 0.95. |
+| `min_reference_an` | Minimum reference called-allele denominator; default 1. |
+| `cluster_fdr` | `global` (default) or `within_population`. |
+| `concatenate_genome` | Write the additional combined VCF; default true. TSV merges run independently. |
+| `python_env` | Optional virtualenv path for analysis workers outside containers. |
+| `analysis_container` / `vep_container` | Optional local images providing each task's executables. |
+| `account` | Optional SLURM worker allocation. |
 
-- main.nf: workflow and processes.
-- nextflow.config: default parameters, resources and executor profiles.
-- run_pipeline.sh: Bash/SLURM controller launcher.
-- params.example.json: paths and analysis settings.
-- bin/pipeline.py: validation, preprocessing, CSQ reference-count extraction, window planning, concatenation, population export, tests and FDR.
-- bin/vcf_to_tsv.py: independent all-transcript exporter with your column conventions.
-- tests/: unit tests and synthetic Nextflow smoke run.
-- examples/: sample, population and gene-list formats.
+Population example (actual tab characters):
 
-Requirements: Nextflow >=25.10.0 with compatible Java, bcftools/htslib 1.21 including fill-tags and setGT plugins, and Python >=3.10 with the packages in requirements.txt. For strict replay, retain an explicit environment lock or immutable image digest, the VEP executable/cache version, and all reference checksums. requirements.txt pins the direct Python dependencies but is not a complete platform lockfile.
-
-The analysis tasks require Python+pysam+SciPy and bcftools in the same environment/image. VEP tasks require VEP, bcftools and ordinary shell utilities. Your CERC VEP image can be reused if it has those commands and a cache-compatible VEP version. No VEP download or image build is automatic.
-
-## Parameters
-
-Copy params.example.json to params.json and replace the absolute paths.
-
-| Parameter | Meaning | Null or omitted behavior |
-| --- | --- | --- |
-| vcfs | One file or glob for disjoint cohort VCF/BCF shards | Required |
-| fasta | Uncompressed reference FASTA with adjacent .fai | Required |
-| samples | One sample ID per line | Keep all VCF samples |
-| populations | Headered TSV with sample_id and population | Overall enrichment only |
-| bed | Plain BED intervals | No interval restriction |
-| genes | One exact VEP gene SYMBOL per line | Select all prepared variants |
-| genotype_filter | bcftools expression selecting genotypes to set missing | No extra quality masking |
-| site_filter | bcftools expression selecting sites to keep, after fill-tags | No extra site filter |
-| remove_zero_ac | Remove variants absent from the entire selected cohort | Default true |
-| window_size | Coordinate window width | Default 25000000 |
-| vep_cache | Offline cache directory including chosen plugins/resources | Required unless skip_vep=true |
-| vep_version | Cache release matching the VEP executable | Default 115; change to your installed version |
-| assembly | GRCh37 or GRCh38 | Default GRCh38 |
-| enable_loftee / enable_cadd / enable_context | Plugins | true / true / false |
-| vep_flags | Additional trusted VEP command-line options | Annotation defaults in config |
-| cluster_fdr | global or within_population | Default global |
-| concatenate_genome | Create the additional genome-wide annotated VCF | Default true |
-| skip_vep | Reuse preannotated normalized biallelic VCFs, mainly for tests | Default false |
-
-Input files may have arbitrary filenames. All shards in a run must have identical sample ID sets and disjoint variant records. They may be chromosome files or nonoverlapping pieces of chromosomes. Requested samples must occur in every shard. Selected variant duplicates cause an error during final aggregation, rather than inflating the hypothesis count. Analyze imputed and genotyped files in separate runs if they overlap.
-
-### Population affiliation
-
-Use exactly these two tab-separated columns:
-
-~~~text
+```text
 sample_id	population
 SAMPLE001	Cluster_1
 SAMPLE002	Cluster_1
 SAMPLE003	Cluster_2
-~~~
+```
 
-Each selected sample must have one population assignment. Duplicate sample assignments fail. Mapping rows for participants excluded by the sample list are ignored and counted in validation metadata. Only populations represented among selected samples are retained. Label ALL is reserved for the combined selected cohort.
+Every selected sample must have exactly one assignment when `populations` is
+supplied. Rows for excluded samples are ignored. Labels are mapped to safe
+`POP0001` INFO suffixes while original labels remain in the TSVs. `ALL` is reserved
+for the selected cohort. Example metadata files contain synthetic IDs only.
 
-Population labels can contain spaces, punctuation or numeric names. They are preserved in result tables and mapped to POP0001, POP0002, etc. for safe VCF INFO names. qc/groups.json records the mapping and actual selected sample counts. No minimum cluster size is imposed.
+BED, VCF and FASTA names/builds must agree; preprocessing does not convert `chr1`
+to `1` or lift over coordinates. VEP itself accepts common chromosome naming
+conventions. Hard-called `GT` is required: dosages are not converted to counts.
+Partially missing genotypes become fully missing. Haploid calls retain their
+ploidy; correct sex chromosome ploidy must already be present in the input.
+Other ALT alleles become non-target alleles during splitting. AN counts called
+alleles, not twice the nominal sample count. Source quality metrics such as R2
+are carried through, not recomputed for a sample subset.
 
-If both files are supplied, the sample-ID file first defines the analysis cohort; the population file partitions that cohort. Omitting samples does not implicitly limit the cohort to rows in the population file: every VCF sample then needs a mapping. Omit populations for overall-only analysis.
+A gene match selects the **variant** when any annotation SYMBOL matches. All its
+transcript annotations are then exported, including those for other genes. No
+pathogenicity or coding-consequence filter is implicit. Without a gene list,
+selected tables contain all retained variants.
 
-### BED and gene files
+## gnomAD reference counts
 
-BED coordinates are zero-based with exclusive end. The preprocessing uses record overlap before normalization. Chromosome names must match the FASTA/VCF; no build or chr-prefix conversion occurs. Gene symbols are exact, case-sensitive matches against SYMBOL in any VEP transcript; aliases are not automatically resolved. The optional BED controls genomic extraction before annotation, while the gene list controls selection after annotation.
+The exporter requires these four CSQ fields (names can be mapped in config):
 
-The pipeline always restricts this implementation to small variants. Therefore “no BED” means no genomic interval restriction within that supported variant scope.
+- `gnomad_exomes_AC_nfe`, `gnomad_exomes_AN_nfe`
+- `gnomad_exomes_non_cancer_AC_nfe`, `gnomad_exomes_non_cancer_AN_nfe`
 
-### Input quality and subset counts
+`--af_gnomade` alone does not supply them. The example uses a custom gnomAD v2
+GRCh38-lifted VCF with `AC_nfe`, `AN_nfe`, `non_cancer_AC_nfe` and
+`non_cancer_AN_nfe`. Supply your own compatible reference and verify its build,
+field names, version and callability. There is no automatic gnomAD download.
 
-Calls such as 0/. or ./1 are made fully missing before counting. At split multiallelic sites, other ALT alleles become non-target alleles, retaining the target-allele denominator. True haploid calls remain haploid; sex-chromosome genotypes must already have correct ploidy.
+`vep_flags` is trusted shell text. Reference paths used only inside it must be
+visible inside your VEP container: explicitly bind their parent directory if
+needed. The example uses an absolute placeholder path for this reason.
 
-Overall fill-tags recalculates AC, AN, AF, MAF, NS, AC_Het, AC_Hom, AC_Hemi, HWE and F_MISSING. Population fill-tags recalculates AC/AN/AF/NS for each group. AN is the number of called alleles at that variant and in that group, not twice the nominal population size. INFO tags such as R2 or AVG_CS remain the source quality metrics; they are not re-estimated for the sample subset.
+Identical values repeated across transcripts are deduplicated. Ambiguous numeric
+counts such as `9&1545` or conflicting scalar values are retained as raw text;
+only the affected reference comparison is skipped with
+`test_status=ambiguous_reference_counts`, missing p/q values and false significance
+flags. The variant remains annotated and exported. Textual `&` in consequence,
+rsID or ClinVar fields is valid and is preserved. Missing reference annotation is
+never converted to AC=0.
 
-Default site_filter is empty. For CaG arrays with FILTER=., do not automatically use PASS-only QC. For imputed data, choose a source-appropriate quality filter, e.g. INFO/DR2>=0.8 only if DR2 actually exists and represents the intended metric. A genotype mask such as FMT/DP<10 | FMT/GQ<20 requires those FORMAT fields and appropriate thresholds for the source.
+## Offline ClinVar snapshots
 
-remove_zero_ac filters on overall cohort AC, never independently on each cluster. Retained variants with AC=0 in a particular cluster remain in that cluster's testing family.
+Download the matching assembly's ClinVar VCF **and its `.tbi` index** before
+submitting a job. Keep each snapshot in its own dated directory:
 
-## gnomAD fields supplied by VEP
+```text
+references/ClinVar/GRCh38/20261129/clinvar_20261129.vcf.gz
+references/ClinVar/GRCh38/20261129/clinvar_20261129.vcf.gz.tbi
+```
 
-No gnomad_vcf parameter or separate gnomAD reference-annotation step is required. Enrichment reads the four fields below from VEP INFO/CSQ, using each allele's annotations once across transcripts:
+Set, for example:
 
-| Required reference quantity | Default CSQ field |
-| --- | --- |
-| NFE AC | gnomad_exomes_AC_nfe |
-| NFE AN | gnomad_exomes_AN_nfe |
-| Non-cancer NFE AC | gnomad_exomes_non_cancer_AC_nfe |
-| Non-cancer NFE AN | gnomad_exomes_non_cancer_AN_nfe |
+```json
+"clinvar_vcf": "/path/to/references/ClinVar/GRCh38/20261129/clinvar_20261129.vcf.gz"
+```
 
-Set reference_csq_fields in nextflow.config if your CSQ names differ. Repeated transcript values must agree; conflicting counts fail. Missing per-variant annotations remain missing, never reference AC=0. Reference AF for testing output is calculated from that reference's AC/AN; annotated AF columns remain in the transcript TSV when available.
+The date above illustrates a filename convention; it does not assert availability
+of that snapshot. Select another downloaded version by changing the path. Set null
+to disable custom ClinVar. The pipeline stages both files and adds an exact-match
+VEP custom annotation with short name `ClinVar`, exporting `CLNSIG`, `CLNREVSTAT`
+and `CLNDN`. URL inputs are rejected for this option; compute jobs do not download
+ClinVar. Verify assembly and header fields before production.
 
-Your VEP command must actually emit both groups' AC/AN fields. The ordinary --af_gnomade flag alone does not supply these four custom count fields. Keep the custom annotation options from your working VEP configuration in vep_flags, or use preannotated normalized input with skip_vep=true. Any resources your VEP annotation configuration itself uses must remain accessible to VEP; the enrichment stage does not need a separate gnomAD resource path. Missing CSQ count columns produce a clear error after annotation.
+The custom columns are `ClinVar`, `ClinVar_CLNSIG`, `ClinVar_CLNREVSTAT` and
+`ClinVar_CLNDN`. They are included in transcript, variant, count and final
+enrichment TSVs. `NA` means no annotation, or that custom ClinVar was disabled;
+inspect `resolved_settings.json` to distinguish these. Transcript rows preserve
+raw values; variant rows deduplicate identical values and join distinct raw
+values with `;`, without selecting a consensus classification. Existing cache
+`CLIN_SIG` is a separate annotation and need not agree with the chosen snapshot.
+ClinVar does not affect enrichment statistics or automatically filter variants.
 
-## Enrichment definition and multiple testing
+## Statistical interpretation
 
-For each selected variant and population, compare:
+Each variant/population is compared independently with each external reference:
 
-| Group | Target ALT count | Non-target called count |
+| Group | Target ALT | Non-target called alleles |
 | --- | --- | --- |
-| Cohort or population | AC | AN − AC |
-| Reference group | Reference AC | Reference AN − Reference AC |
+| Cohort/population | AC | AN − AC |
+| gnomAD reference | reference_AC | reference_AN − reference_AC |
 
-These are allele-count tests, not carrier-count tests. The reference groups are gnomAD exome NFE and its NFE non-cancer subset. Cluster tests compare each population to each external reference; they do not compare that population with the rest of CaG.
+The test is **Fisher's exact test on allele counts**, not a carrier test or a
+gene burden test. Populations are compared with gnomAD, not with the remainder of
+the cohort. `greater` tests for increased cohort allele frequency; `two-sided`
+tests for either direction. OR uses the conditional maximum likelihood estimate.
+Confidence intervals are exact, two-sided marginal intervals for both test modes;
+no pseudocount is added. An OR can be infinite when reference AC=0.
 
-Default: Fisher exact test with alternative=greater, conditional maximum-likelihood OR, and a two-sided marginal 95% exact confidence interval. A true matched reference AC=0 with AN>0 is testable and can yield infinite OR. No pseudocount is added. Missing reference counts, missing/zero cohort AN, inadequate reference AN and degenerate tables are untestable. They retain test_status with NA statistics and enriched=False.
+BH correction pools testable variants across chromosomes, separately for each
+reference and for overall versus cluster analyses. `q_within_population` corrects
+within each population; `q_across_populations` pools all variant × cluster tests.
+`q_value` uses the latter by default, or the within-population value when
+`cluster_fdr=within_population`. Overall results always use their own cohort family.
 
-BH correction always pools all chromosomes. Output includes:
+- `enriched=True`: tested, q_value ≤ alpha and OR > 1.
+- `depleted=True`: tested, q_value ≤ alpha and OR < 1; this column exists only
+  for `alternative=two-sided`.
+- False flags also include untestable variants; inspect `test_status`.
 
-- q_within_population: all testable variants within that population and reference.
-- q_across_populations: all testable variant × cluster pairs combined, separately for each external reference. Overall cohort tests are a separate family and are not mixed with the cluster tests.
-- q_value: q_across_populations by default, or q_within_population when cluster_fdr=within_population.
-- enriched: test_status=tested, q_value<=alpha and OR>1.
+Missing/unusable counts and degenerate tables have no p/q value and do not enter
+BH correction. Confidence intervals are not adjusted for multiple testing and
+are not an additional significance requirement. NFE and NFE non-cancer overlap
+and are sensitivity comparisons, not independent replications.
 
-Uncorrected confidence intervals are not simultaneous/FDR-adjusted intervals. With a one-sided p-value and a two-sided confidence interval, significance thresholds need not coincide; enriched does not additionally require CI_low>1. The two reference groups overlap, so they are sensitivity comparisons rather than independent replications.
-
-Comparability of ancestry, callability, sequencing/imputation QC and variant representation matters. A variant absent from gnomAD is not automatically a zero reference count. gnomAD exome comparisons are especially limited for WGS/imputed variants outside callable exome sequence. Use an appropriate shared-callability BED if that matches the analysis. Fisher tests do not model relatedness or imputation uncertainty; choose your sample subset and quality filters accordingly.
-
-Whole-genome × many-cluster testing can create very large numbers of exact tests. Statistical testing is parallelized by chromosome, while final FDR uses SQLite and scratch disk. Request sufficient time/disk and use BED/gene filters where justified.
+Ancestry, relatedness, sequencing QC, representation and shared callability affect
+interpretation. Exome reference comparisons are particularly limited outside
+callable exome regions in WGS data. Consider a justified shared-callability BED.
+The test does not model relatedness or imputation uncertainty. With
+`remove_zero_ac=true`, variants absent from the entire selected cohort are removed
+before testing; a two-sided run therefore does not test every possible depleted
+or cohort-absent variant.
 
 ## Outputs
 
-| Location under outdir | Contents |
+All paths below are relative to `outdir`; TSVs are gzip-compressed.
+
+| Path | Contents |
 | --- | --- |
-| qc/ | Effective sample list, population map, cleaned optional files and validation/software metadata |
-| counts/ | Indexed cohort VCFs with recalculated overall and population counts |
-| logs/ | VEP window logs |
-| vcf/chromosomes/ | Annotated VCF/index for each chromosome |
-| vcf/all.vep.vcf.gz | Optional combined annotated VCF/index |
-| selected/ | Gene-selected VCF/index per chromosome; all prepared variants if genes omitted |
-| tables/*.all_transcripts.tsv.gz | Your transcript-level format for all annotated variants |
-| tables/*.selected_transcripts.tsv.gz | All transcripts for selected variants |
-| tables/*.selected_variants.tsv.gz | One row per selected variant |
-| tables/*.counts_for_tests.tsv.gz | One row per variant/population with reference and cohort counts |
-| enrichment/overall.NFE.tsv.gz | Overall vs NFE |
-| enrichment/overall.NFE_non_cancer.tsv.gz | Overall vs NFE non-cancer |
-| enrichment/clusters.NFE.tsv.gz | All clusters vs NFE |
-| enrichment/clusters.NFE_non_cancer.tsv.gz | All clusters vs NFE non-cancer |
-| enrichment/enrichment.summary.json | Testing-family sizes, status counts, enriched counts and population metadata |
+| `qc/` | Selected sample IDs, group mapping, cleaned optional files and validation metadata. |
+| `counts/*.counts.vcf.gz` | Selected genotypes and recalculated overall/population counts, plus indexes. |
+| `logs/*.vep.log` | VEP window diagnostics. |
+| `vcf/chromosomes/*.vep.vcf.gz` | One sites-only annotated VCF per chromosome, plus indexes. |
+| `vcf/all.vep.vcf.gz` | Optional combined annotated VCF and index. |
+| `selected/*.selected.vcf.gz` | Gene-selected annotated chromosome VCFs and indexes. |
+| `tables/*.all_transcripts.tsv.gz` | All VEP annotation rows for all retained variants. |
+| `tables/*.selected_transcripts.tsv.gz` | All annotation rows for gene-selected variants. |
+| `tables/*.selected_variants.tsv.gz` | One row per selected variant. |
+| `tables/*.counts_for_tests.tsv.gz` | One selected variant × population per row before reference tests. |
+| `tables/genomewide/genomewide.all_transcripts.tsv.gz` | Merged all-annotation tables, unrestricted by gene list. |
+| `tables/genomewide/genomewide.selected_transcripts.tsv.gz` | Merged selected annotation tables. |
+| `tables/genomewide/genomewide.selected_variants.tsv.gz` | Merged selected variants. |
+| `tables/genomewide/*.summary.json` | Merge row counts and input files. |
+| `enrichment/overall.NFE.tsv.gz` | Selected cohort versus gnomAD NFE. |
+| `enrichment/overall.NFE_non_cancer.tsv.gz` | Selected cohort versus NFE non-cancer. |
+| `enrichment/clusters.NFE.tsv.gz` | All population comparisons versus NFE. |
+| `enrichment/clusters.NFE_non_cancer.tsv.gz` | All population comparisons versus NFE non-cancer. |
+| `enrichment/enrichment.summary.json` | Family sizes, test-status counts, significant counts and statistical settings. |
+| `resolved_settings.json` | Resolved run parameters, including chosen ClinVar path. |
+| `execution_report.html`, `execution_timeline.html`, `execution_trace.tsv` | Nextflow run reports. |
 
-All four result files are emitted even without a population file; cluster tables then contain headers only. Enrichment tables include CHROM/POS/ID/REF/ALT, gene/consequence summaries, original population label, nominal sample_count, actual AC/AN/AF/NS, both reference count sets, reference_AF, OR, CI_low/CI_high, p_value, all q-value scopes, test_status and enriched.
+“Genomewide” means all configured inputs **after preprocessing and BED/site/sample
+filters**; it does not restore excluded variants. Genomewide tables contain one
+header, ordered by chromosome filename (numeric, X, Y, MT), preserving rows within
+each input. The merge checks matching headers and records row counts.
 
-All-transcript tables preserve your VEP fields when available. The four gnomAD count columns are extracted from CSQ; their header fields are required for enrichment. Missing values use NA. info_cols controls exported INFO columns. Number=A and Number=R arrays are handled using their header definitions; arbitrary vectors are not guessed to be per-allele values.
+Cluster files are emitted with headers only when no population file is supplied.
+Annotation rows can include non-transcript features such as regulatory features;
+`Feature` identifies the annotated feature. See
+[docs/OUTPUT_COLUMNS.md](docs/OUTPUT_COLUMNS.md) for the enrichment column dictionary.
+The raw per-chromosome test TSVs remain in Nextflow work directories, while the
+final adjusted tables are published under `enrichment/`.
 
-Annotated VCFs are sites-only after counting. The counts/ VCFs retain the selected genotypes. To identify carriers later, use those counted genotype VCFs.
+## Plugins and container layout
 
-At root: resolved_settings.json and Nextflow HTML report, timeline and trace. Retain original input metadata/checksums, the software environment/image digests, and the work directory plus the launch directory's Nextflow cache if you want resume.
+Expected cache layout for optional plugins:
 
-## Python environment
+```text
+vep_cache/
+  homo_sapiens/
+  Plugins/
+  loftee_GRCh38/              # or GRCh37
+  loftee_db_GRCh38/           # or GRCh37
+  CADD_GRCh38/                # or GRCh37
+```
 
-The launcher now contains your environment path, immediately after the RESUME setting:
+LoFTEE uses the assembly-specific ancestor FASTA, conservation database and,
+for GRCh38, GERP bigWig. CADD uses `whole_genome_SNVs.tsv.gz` and the configured
+indel file. The cache, plugins and image must match your installed resources.
+Inputs explicitly passed to processes are staged; resources referenced only in
+extra shell flags may require explicit Apptainer bind paths in a site config.
 
-~~~bash
-PYTHON_ENV="${PYTHON_ENV-/lustre06/project/6072431/shared/virtualenv_python_3.14.2_gnomix}"
-if [[ -n "$PYTHON_ENV" ]]; then
-  source "$PYTHON_ENV/bin/activate"
-fi
-~~~
+## Standalone exporter
 
-Change that variable in run_pipeline.sh, or export PYTHON_ENV before submission. The launcher forwards --python_env to Nextflow. The analysis label's beforeScript activates the same environment on worker nodes. VEP container tasks use their own software; when analysis_container is set, analysis tasks use that image's Python instead of the host virtualenv. Set PYTHON_ENV="" to use the existing Python on PATH.
+```bash
+python3 bin/vcf_to_tsv.py -i annotated.vcf.gz -o annotations.tsv.gz \
+  --info-cols AF,AC,AN,NS,AC_Hom,AC_Het,HWE
+```
 
-For direct Nextflow invocation without the launcher, set --python_env /lustre06/project/6072431/shared/virtualenv_python_3.14.2_gnomix or params.python_env in your parameter JSON.
+Requires VEP CSQ with its Format header. Multiallelic CSQ requires `ALLELE_NUM`.
+INFO Number=A/R is handled according to the VCF header; other vector values are
+preserved without guessing allele specificity. The standalone exporter copies
+requested default VEP fields; custom reference-field renaming belongs to the
+pipeline exporter. Pipeline annotation schemas should be consistent across shards
+because the genomewide merge requires identical headers.
 
-## Running on Narval
+## Validation and resume
 
-Load the site's Nextflow/Java environment and activate the Python/bcftools environment on controller and workers. Add Apptainer if using images. Do not assume an old allocation name remains valid.
-
-~~~bash
-cp params.example.json params.json
-# Edit params.json: real paths, VEP/cache release, optional files and current account.
-sbatch --account=YOUR_ACCOUNT \
-  --export=ALL,PARAMS=/absolute/path/params.json,PROFILE=slurm \
-  run_pipeline.sh
-~~~
-
-The account in params.json applies to worker jobs; --account on sbatch applies to the controller. The launcher does not guess module names. For Apptainer, set analysis_container and vep_container to tested immutable SIF paths and use PROFILE=slurm,apptainer. Inputs, including the cache and reference resources, are staged/mounted automatically. Resources referenced only by extra vep_flags need explicit mounts in a site config.
-
-Use separate parameter files and output/work directories for your WGS FC, imputed EUR-unrelated and genotyped EUR-unrelated analyses. A population file can be shared if it covers all selected IDs.
-
-Local execution:
-
-~~~bash
-nextflow run main.nf -params-file params.json -work-dir /path/work -resume
-~~~
-
-Launcher's RESUME defaults to true. Retain the launch directory's Nextflow cache and its work directory. Outputs and execution reports within the same outdir are replaced on a rerun; choose a new outdir for a distinct analysis.
-
-### Plugins
-
-Expected cache layout follows the CERC arrangement:
-
-- homo_sapiens/
-- loftee_GRCh38/ or loftee_GRCh37/
-- loftee_db_GRCh38/ or loftee_db_GRCh37/
-- Plugins/ for CADD and optional CONTEXT
-- CADD_GRCh38/ or CADD_GRCh37/
-
-LoFTEE resources are selected by assembly. cadd_indels can override the default indel filename. The cache layout and filenames must agree with your installed resources, and VEP version/cache release must match. Enable plugins only after their resources are available.
-
-## Standalone TSV conversion
-
-~~~bash
-python3 bin/vcf_to_tsv.py \
-  -i input.vep.vcf.gz \
-  -o output.tsv.gz \
-  --info-cols IMPUTED,MAF,AVG_CS,R2,AF,F_MISSING,NS,AN,AC
-~~~
-
-Every transcript gets a row. For multiallelic input, VEP ALLELE_NUM is required, avoiding unsafe indel allele-string matching. Pipeline input is normalized and split before new VEP annotation.
-
-## Verification before production
-
-Run the bundled checks on your installed environment before production:
-
-~~~bash
-python3 -m py_compile bin/pipeline.py bin/vcf_to_tsv.py tests/*.py
+```bash
+python3 -m py_compile bin/*.py tests/*.py
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 bash tests/run_smoke.sh /absolute/path/new-smoke-directory
-~~~
+```
 
-The synthetic test uses real bcftools, Nextflow, Python and statistical calculations with skip_vep=true. It exercises two chromosomes, window boundaries, optional BED/sample/gene inputs, overall and population allele denominators, missing CSQ reference counts, duplicate transcript annotations, and both within-population and combined cluster correction against SciPy BH.
+The smoke run requires Nextflow and real bcftools/plugins; it uses synthetic,
+preannotated input (`skip_vep=true`). Check [VALIDATION.md](VALIDATION.md) for what
+was actually run for this release. Then test a small real region with VEP,
+plugins and your chosen reference snapshots before scaling up.
 
-Then run a small actual region with skip_vep=false, confirm LoFTEE/CADD output and both CSQ AC/AN field pairs, and inspect the allele-count tables before scaling up. skip_vep reuse rejects multiallelic input and allele representation changes; ordinary runs should reannotate after normalization.
+Keep the launch directory's Nextflow cache and the work directory to resume.
+Changing bundled Python scripts or `resolved_settings.json` can invalidate many
+stages because these are shared process inputs. This release retains that design;
+the observed Narval cache invalidation issue remains unresolved. Do not edit files
+while a run using them is active. Failed or cancelled tasks may need to rerun.
+`OSError: [Errno 5]` while importing from CVMFS is a filesystem read failure;
+retries may help transient failures, but persistent cases need site support.
 
-## Documentation
+## Preparing a GitHub commit
 
-- [bcftools](https://www.htslib.org/doc/bcftools.html)
-- [fill-tags population files](https://samtools.github.io/bcftools/howtos/plugin.fill-tags.html)
-- [SciPy OR and confidence intervals](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.contingency.odds_ratio.html)
-- [Original CERC pipeline](https://github.com/CERC-Genomic-Medicine/vep_pipeline)
+Extract the release archive into a working checkout and inspect the diff. Keep
+actual cohort paths and metadata in the ignored `params.json`; commit
+`params.example.json`, source, tests and documentation. `.gitignore` excludes local
+settings, work directories, results and common reference/data files. Review any
+previously tracked files separately: adding ignore rules does not untrack them.
+The archive includes no cohort data, images or reference databases. No license
+is assigned by this release; choose an appropriate license before distribution
+if required by your project.
+
+## Attribution and documentation
+
+The chromosome-window approach and cache layout were inspired by the
+[CERC VEP pipeline](https://github.com/CERC-Genomic-Medicine/vep_pipeline).
+The Nextflow orchestration and enrichment implementation are custom; the TSV
+exporter adapts Justin Pelletier's supplied script. Reference data and third-party
+software have their own attribution and distribution requirements.
+
+- [VEP custom annotation](https://www.ensembl.org/info/docs/tools/vep/script/vep_custom.html)
+- [ClinVar downloads](https://www.ncbi.nlm.nih.gov/clinvar/docs/ftp_primer/)
+- [bcftools manual](https://www.htslib.org/doc/bcftools.html)
+- [Nextflow caching and resume](https://docs.seqera.io/nextflow/cache-and-resume)
+- [SciPy Fisher exact test](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.fisher_exact.html)
+- [SciPy conditional odds ratio](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.contingency.odds_ratio.html)
