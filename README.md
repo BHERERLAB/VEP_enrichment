@@ -126,14 +126,72 @@ All VCF shards must contain the same sample IDs and disjoint records. Separate c
 nextflow run main.nf -params-file params.json -work-dir work_vep_enrichment -resume
 ```
 
-**Narval/SLURM run**, from the repository root:
+**Narval/SLURM run**, from the repository root, using [run_pipeline.sh](run_pipeline.sh):
 
 ```bash
-module load StdEnv/2023 nextflow apptainer bcftools
-export PYTHON_ENV=/absolute/path/to/your/python_environment
-export PROFILE=slurm,apptainer
+# Optional: override the launcher's default Python environment.
+# export PYTHON_ENV=/absolute/path/to/your/python_environment
 sbatch --account=YOUR_ACCOUNT run_pipeline.sh
 ```
+
+The launcher below loads the Narval modules, requests 1 CPU/4 GB/24 hours for the controller, and enables `-resume` and JSON cache-hash diagnostics. Worker resources are configured separately by Nextflow. Its Python environment path is site-specific; override it if needed. Submit from the repository root or set `PIPELINE_DIR`. `PARAMS`, `PROFILE`, `WORK_DIR` and `RESUME` can also be overridden through exported environment variables.
+
+<details>
+<summary>Narval launcher: run_pipeline.sh</summary>
+
+```bash
+#!/usr/bin/env bash
+#SBATCH --job-name=vep_enrichment
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=4G
+#SBATCH --time=24:00:00
+#SBATCH --output=vep_enrichment.log
+
+
+set -euo pipefail
+module load StdEnv/2023
+module load nextflow
+module load apptainer
+module load bcftools
+
+# Under SLURM, use the directory from which sbatch was submitted.
+# PIPELINE_DIR allows an explicit override.
+ROOT="${PIPELINE_DIR:-${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}}"
+PARAMS="${PARAMS:-${ROOT}/params.json}"
+PROFILE="${PROFILE:-slurm,apptainer}"
+WORK_DIR="${WORK_DIR:-${SLURM_SUBMIT_DIR:-$PWD}/work_vep_enrichment}"
+RESUME="${RESUME:-true}"
+
+
+# Change this path, or override it with an exported PYTHON_ENV.
+# Set PYTHON_ENV="" to use the Python already on PATH.
+PYTHON_ENV="${PYTHON_ENV-/path/to/virtualenv_python_3.14.2_gnomix}"
+
+if [[ -n "$PYTHON_ENV" ]]; then
+  [[ -f "$PYTHON_ENV/bin/activate" ]] || { echo "Missing Python environment: $PYTHON_ENV" >&2; exit 1; }
+  source "$PYTHON_ENV/bin/activate"
+fi
+
+[[ -f "$PARAMS" ]] || { echo "Missing parameters: $PARAMS" >&2; exit 1; }
+command -v nextflow >/dev/null || { echo 'Load Nextflow/Java first' >&2; exit 1; }
+args=(run "$ROOT/main.nf" -params-file "$PARAMS" -profile "$PROFILE" -work-dir "$WORK_DIR" --python_env "$PYTHON_ENV")
+args+=(-dump-hashes json)
+
+case "$RESUME" in
+  true) args+=(-resume);;
+  false) ;;
+  *) echo 'RESUME must be true or false' >&2; exit 1;;
+esac
+
+
+printf 'Launching: nextflow'
+printf ' %q' "${args[@]}" "$@"
+printf '\n'
+
+exec nextflow "${args[@]}" "$@"
+```
+
+</details>
 
 Set `account` in `params.json` for worker jobs as well. `PYTHON_ENV` activates the environment on the controller and analysis workers; use an environment with pysam/SciPy installed. Extra resource paths inside `vep_flags` must be visible inside the container. Genome VCF concatenation requests **64 GB and 24 hours**.
 
