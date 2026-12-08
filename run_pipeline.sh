@@ -23,7 +23,7 @@ RESUME="${RESUME:-true}"
 
 # Change this path, or override it with an exported PYTHON_ENV.
 # Set PYTHON_ENV="" to use the Python already on PATH.
-PYTHON_ENV="${PYTHON_ENV-/lustre06/project/6072431/shared/virtualenv_python_3.14.2_gnomix}"
+PYTHON_ENV="${PYTHON_ENV-/path/to/virtualenv_python_3.14.2_gnomix}"
 
 if [[ -n "$PYTHON_ENV" ]]; then
   [[ -f "$PYTHON_ENV/bin/activate" ]] || { echo "Missing Python environment: $PYTHON_ENV" >&2; exit 1; }
