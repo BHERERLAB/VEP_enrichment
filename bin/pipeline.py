@@ -14,7 +14,8 @@ from collections import Counter
 from pathlib import Path
 
 import pysam
-from vcf_to_tsv import CLINVAR_FIELDS, VEP_FIELDS, annotations, format_info, write_transcripts
+from vcf_to_tsv import (CLINVAR_FIELDS, CLINVAR_EXPORT_FIELDS, VEP_FIELDS,
+                        annotations, clinvar_stars, format_info, write_transcripts)
 
 REFERENCE_FIELDS = [
     "gnomad_exomes_AC_nfe", "gnomad_exomes_AN_nfe",
@@ -25,7 +26,7 @@ COMPARISONS = {
     "NFE_non_cancer": REFERENCE_FIELDS[2:]
 }
 FIXED = ["CHROM", "POS", "ID", "REF", "ALT", "SYMBOL", "Consequence"]
-COUNT_COLUMNS = FIXED + ["population_id", "population", "sample_count", "AC", "AN", "AF", "NS"] + REFERENCE_FIELDS + CLINVAR_FIELDS
+COUNT_COLUMNS = FIXED + ["population_id", "population", "sample_count", "AC", "AN", "AF", "NS"] + REFERENCE_FIELDS + CLINVAR_EXPORT_FIELDS
 
 def run(command):
     subprocess.run([str(x) for x in command], check=True)
@@ -319,9 +320,9 @@ def export(a, p):
     selected = pysam.VariantFile(a.prefix+".selected.vcf.gz","wz",header=v.header)
     info = list(dict.fromkeys(p["info_cols"]))
     transcript_fields = [x for x in VEP_FIELDS
-                         if (x in keys or x in REFERENCE_FIELDS or x in CLINVAR_FIELDS) and x not in info]
+                         if (x in keys or x in REFERENCE_FIELDS or x in CLINVAR_EXPORT_FIELDS) and x not in info]
     transcript_header = ["CHROM","POS","ID","REF","ALT"] + info + transcript_fields
-    variant_header = list(dict.fromkeys(FIXED + info + REFERENCE_FIELDS + CLINVAR_FIELDS +
+    variant_header = list(dict.fromkeys(FIXED + info + REFERENCE_FIELDS + CLINVAR_EXPORT_FIELDS +
                                       ["gnomad_ambiguous_count_fields"]))
     with gzip.open(a.prefix+".all_transcripts.tsv.gz","wt") as all_t, \
          gzip.open(a.prefix+".selected_transcripts.tsv.gz","wt") as selected_t, \
@@ -366,6 +367,7 @@ def export(a, p):
                 observed = dict.fromkeys(str(ann[field]) for ann in anns
                                          if ann.get(field) not in (None, "", ".", "NA", "-"))
                 clinvar_values[field] = ";".join(observed) or "NA"
+            clinvar_values["ClinVar_stars"] = clinvar_stars(clinvar_values["ClinVar_CLNREVSTAT"])
             row.update(clinvar_values)
             values = {key:format_info(rec,key,0) for key in info}
             values.update({key:display(value) for key,value in refs.items()})
