@@ -1,6 +1,6 @@
 # VEP annotation and population variant enrichment
 
-**Version 0.3.0** — Nextflow pipeline for offline VEP annotation, optional sample/BED/gene selection, population allele counts, and enrichment against gnomAD exome NFE and NFE non-cancer.
+**Version 1.0** — Nextflow pipeline for offline VEP annotation, optional sample/BED/gene selection, population allele counts, and enrichment against gnomAD exome NFE and NFE non-cancer.
 
 Choose **1** to install a new setup or **2** to reuse the CERC setup on Narval. Then follow the shared ClinVar and run instructions below. No databases are downloaded during pipeline jobs.
 
