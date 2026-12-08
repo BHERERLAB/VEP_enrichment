@@ -56,8 +56,8 @@ Continue with the ClinVar download below if you want an independent ClinVar snap
 
 ```json
 {
-  "vep_cache": "/lustre06/project/6061810/CERC_Public/tools/VEP/vep_cache",
-  "vep_container": "/lustre06/project/6061810/CERC_Public/tools/VEP/vep.sif",
+  "vep_cache": "/path/to/vep_cache",
+  "vep_container": "/path/to/vep.sif",
   "vep_version": 112,
   "assembly": "GRCh38",
   "skip_vep": false
